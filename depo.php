@@ -5,8 +5,129 @@ kullaniciKontrol();
 $oyuncu = oyuncuBilgileri($pdo, $_SESSION['oyuncu_id']);
 $mesaj = '';
 
-// Ürün satın alma işlemi
-if (isset($_POST['urun_satin_al'])) {
+// Pazar yerinde ürün satma işlemi
+if (isset($_POST['pazara_sat'])) {
+    $urun_id = $_POST['urun_id'];
+    $miktar = (int)$_POST['miktar'];
+    $birim_fiyat = (float)$_POST['birim_fiyat'];
+    
+    if ($miktar <= 0 || $birim_fiyat <= 0) {
+        $mesaj = hataMesaj("Geçerli miktar ve fiyat girin!");
+    } else {
+        // Depoda bu üründen yeterli stok var mı kontrol et
+        $stmt = $pdo->prepare("SELECT * FROM oyuncu_depolari WHERE oyuncu_id = ? AND urun_id = ?");
+        $stmt->execute([$_SESSION['oyuncu_id'], $urun_id]);
+        $depo_stok = $stmt->fetch();
+        
+        if (!$depo_stok || $depo_stok['stok_miktari'] < $miktar) {
+            $mesaj = hataMesaj("Yetersiz stok! Mevcut: " . ($depo_stok ? $depo_stok['stok_miktari'] : 0) . " adet");
+        } else {
+            $toplam_tutar = $miktar * $birim_fiyat;
+            
+            $pdo->beginTransaction();
+            try {
+                // Depodan stok düş
+                $stmt = $pdo->prepare("UPDATE oyuncu_depolari SET stok_miktari = stok_miktari - ? WHERE oyuncu_id = ? AND urun_id = ?");
+                $stmt->execute([$miktar, $_SESSION['oyuncu_id'], $urun_id]);
+                
+                // Pazar yerinde ilan oluştur
+                $stmt = $pdo->prepare("
+                    INSERT INTO pazar_ilanları (satici_id, urun_id, miktar, birim_fiyat, toplam_tutar) 
+                    VALUES (?, ?, ?, ?, ?)
+                ");
+                $stmt->execute([$_SESSION['oyuncu_id'], $urun_id, $miktar, $birim_fiyat, $toplam_tutar]);
+                
+                $pdo->commit();
+                $mesaj = basariliMesaj("Ürün pazar yerinde satışa çıkarıldı! {$miktar} adet - " . formatPara($toplam_tutar));
+                
+            } catch (Exception $e) {
+                $pdo->rollBack();
+                $mesaj = hataMesaj("İşlem sırasında hata oluştu!");
+            }
+        }
+    }
+}
+
+// Pazar yerinden ürün satın alma işlemi
+if (isset($_POST['pazardan_al'])) {
+    $ilan_id = $_POST['ilan_id'];
+    $satin_alma_miktari = (int)$_POST['satin_alma_miktari'];
+    
+    // İlan bilgilerini al
+    $stmt = $pdo->prepare("
+        SELECT pi.*, u.urun_adi, o.kullanici_adi as satici_adi 
+        FROM pazar_ilanları pi
+        JOIN urunler u ON pi.urun_id = u.id
+        JOIN oyuncular o ON pi.satici_id = o.id
+        WHERE pi.id = ? AND pi.durum = 'aktif' AND pi.satici_id != ?
+    ");
+    $stmt->execute([$ilan_id, $_SESSION['oyuncu_id']]);
+    $ilan = $stmt->fetch();
+    
+    if (!$ilan) {
+        $mesaj = hataMesaj("Geçersiz ilan veya kendi ilanınızı alamazsınız!");
+    } elseif ($satin_alma_miktari <= 0 || $satin_alma_miktari > $ilan['miktar']) {
+        $mesaj = hataMesaj("Geçersiz miktar! Mevcut: {$ilan['miktar']} adet");
+    } else {
+        $toplam_tutar = $satin_alma_miktari * $ilan['birim_fiyat'];
+        
+        if ($oyuncu['para'] >= $toplam_tutar) {
+            $pdo->beginTransaction();
+            try {
+                // Alıcının parasını düş
+                $stmt = $pdo->prepare("UPDATE oyuncular SET para = para - ? WHERE id = ?");
+                $stmt->execute([$toplam_tutar, $_SESSION['oyuncu_id']]);
+                
+                // Satıcının parasını artır
+                $stmt = $pdo->prepare("UPDATE oyuncular SET para = para + ? WHERE id = ?");
+                $stmt->execute([$toplam_tutar, $ilan['satici_id']]);
+                
+                // Alıcının deposuna ürün ekle
+                $stmt = $pdo->prepare("
+                    INSERT INTO oyuncu_depolari (oyuncu_id, urun_id, stok_miktari, ortalama_maliyet) 
+                    VALUES (?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE 
+                    stok_miktari = stok_miktari + VALUES(stok_miktari),
+                    ortalama_maliyet = ((stok_miktari * ortalama_maliyet) + (VALUES(stok_miktari) * VALUES(ortalama_maliyet))) / (stok_miktari + VALUES(stok_miktari))
+                ");
+                $stmt->execute([$_SESSION['oyuncu_id'], $ilan['urun_id'], $satin_alma_miktari, $ilan['birim_fiyat']]);
+                
+                // Ticaret geçmişi kaydet
+                $stmt = $pdo->prepare("
+                    INSERT INTO ticaret_gecmisi (ilan_id, alici_id, satici_id, urun_id, miktar, birim_fiyat, toplam_tutar) 
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                ");
+                $stmt->execute([$ilan_id, $_SESSION['oyuncu_id'], $ilan['satici_id'], $ilan['urun_id'], $satin_alma_miktari, $ilan['birim_fiyat'], $toplam_tutar]);
+                
+                // İlanı güncelle
+                if ($satin_alma_miktari == $ilan['miktar']) {
+                    // Tüm miktar alındı, ilan tamamlandı
+                    $stmt = $pdo->prepare("UPDATE pazar_ilanları SET durum = 'satildi' WHERE id = ?");
+                    $stmt->execute([$ilan_id]);
+                } else {
+                    // Kısmi alım, ilandaki miktarı azalt
+                    $yeni_miktar = $ilan['miktar'] - $satin_alma_miktari;
+                    $yeni_toplam = $yeni_miktar * $ilan['birim_fiyat'];
+                    $stmt = $pdo->prepare("UPDATE pazar_ilanları SET miktar = ?, toplam_tutar = ? WHERE id = ?");
+                    $stmt->execute([$yeni_miktar, $yeni_toplam, $ilan_id]);
+                }
+                
+                $pdo->commit();
+                $oyuncu['para'] -= $toplam_tutar;
+                $mesaj = basariliMesaj("{$satin_alma_miktari} adet {$ilan['urun_adi']} satın alındı! Toplam: " . formatPara($toplam_tutar));
+                
+            } catch (Exception $e) {
+                $pdo->rollBack();
+                $mesaj = hataMesaj("Satın alma sırasında hata oluştu!");
+            }
+        } else {
+            $mesaj = hataMesaj("Yetersiz bakiye! Gerekli: " . formatPara($toplam_tutar));
+        }
+    }
+}
+
+// Mağazaya ürün transfer işlemi
+if (isset($_POST['magazaya_transfer'])) {
     $urun_id = $_POST['urun_id'];
     $miktar = (int)$_POST['miktar'];
     $magaza_id = $_POST['magaza_id'];
@@ -15,10 +136,10 @@ if (isset($_POST['urun_satin_al'])) {
     if ($miktar <= 0) {
         $mesaj = hataMesaj("Geçerli bir miktar girin!");
     } else {
-        // Ürün bilgilerini al
-        $stmt = $pdo->prepare("SELECT * FROM urunler WHERE id = ?");
-        $stmt->execute([$urun_id]);
-        $urun = $stmt->fetch();
+        // Depo stoku kontrol et
+        $stmt = $pdo->prepare("SELECT * FROM oyuncu_depolari WHERE oyuncu_id = ? AND urun_id = ?");
+        $stmt->execute([$_SESSION['oyuncu_id'], $urun_id]);
+        $depo_stok = $stmt->fetch();
         
         // Raf bilgilerini kontrol et
         $stmt = $pdo->prepare("
@@ -30,97 +151,135 @@ if (isset($_POST['urun_satin_al'])) {
         $stmt->execute([$raf_id, $_SESSION['oyuncu_id']]);
         $raf = $stmt->fetch();
         
-        if (!$raf) {
+        if (!$depo_stok || $depo_stok['stok_miktari'] < $miktar) {
+            $mesaj = hataMesaj("Yetersiz depo stoku! Mevcut: " . ($depo_stok ? $depo_stok['stok_miktari'] : 0) . " adet");
+        } elseif (!$raf) {
             $mesaj = hataMesaj("Geçersiz raf seçimi!");
         } elseif ($raf['urun_id'] && $raf['urun_id'] != $urun_id) {
-            $mesaj = hataMesaj("Bu rafta farklı bir ürün var! Önce mevcut ürünü satın.");
+            $mesaj = hataMesaj("Bu rafta farklı bir ürün var!");
         } else {
-            $toplam_maliyet = $miktar * $urun['alis_fiyati'];
-            
-            if ($oyuncu['para'] >= $toplam_maliyet) {
-                if ($urun['stok_durumu'] >= $miktar) {
-                    $pdo->beginTransaction();
-                    try {
-                        // Ürün stokunu düş
-                        $stmt = $pdo->prepare("UPDATE urunler SET stok_durumu = stok_durumu - ? WHERE id = ?");
-                        $stmt->execute([$miktar, $urun_id]);
-                        
-                        // Oyuncu parasını düş
-                        $stmt = $pdo->prepare("UPDATE oyuncular SET para = para - ? WHERE id = ?");
-                        $stmt->execute([$toplam_maliyet, $_SESSION['oyuncu_id']]);
-                        
-                        // Rafa ürün ekle
-                        if ($raf['urun_id']) {
-                            // Mevcut ürün varsa stok artır
-                            $stmt = $pdo->prepare("UPDATE magaza_raflari SET stok_miktari = stok_miktari + ? WHERE id = ?");
-                            $stmt->execute([$miktar, $raf_id]);
-                        } else {
-                            // Boş rafa ürün yerleştir
-                            $stmt = $pdo->prepare("UPDATE magaza_raflari SET urun_id = ?, stok_miktari = ?, satis_fiyati = ? WHERE id = ?");
-                            $stmt->execute([$urun_id, $miktar, $urun['onerilen_satis_fiyati'], $raf_id]);
-                        }
-                        
-                        // Lojistik işlemi kaydet
-                        $stmt = $pdo->prepare("
-                            INSERT INTO lojistik_islemleri (oyuncu_id, magaza_id, urun_id, miktar, birim_maliyet, toplam_maliyet) 
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        ");
-                        $stmt->execute([$_SESSION['oyuncu_id'], $magaza_id, $urun_id, $miktar, $urun['alis_fiyati'], $toplam_maliyet]);
-                        
-                        $pdo->commit();
-                        $mesaj = basariliMesaj("Başarılı! {$miktar} adet {$urun['urun_adi']} satın alındı. Toplam: " . formatPara($toplam_maliyet));
-                        $oyuncu['para'] -= $toplam_maliyet;
-                        
-                    } catch (Exception $e) {
-                        $pdo->rollBack();
-                        $mesaj = hataMesaj("İşlem sırasında hata oluştu!");
-                    }
+            $pdo->beginTransaction();
+            try {
+                // Depodan stok düş
+                $stmt = $pdo->prepare("UPDATE oyuncu_depolari SET stok_miktari = stok_miktari - ? WHERE oyuncu_id = ? AND urun_id = ?");
+                $stmt->execute([$miktar, $_SESSION['oyuncu_id'], $urun_id]);
+                
+                // Rafa ürün ekle
+                if ($raf['urun_id']) {
+                    // Mevcut ürün varsa stok artır
+                    $stmt = $pdo->prepare("UPDATE magaza_raflari SET stok_miktari = stok_miktari + ? WHERE id = ?");
+                    $stmt->execute([$miktar, $raf_id]);
                 } else {
-                    $mesaj = hataMesaj("Depoda yeterli stok yok! Mevcut: {$urun['stok_durumu']} adet");
+                    // Boş rafa ürün yerleştir
+                    $stmt = $pdo->prepare("
+                        UPDATE magaza_raflari 
+                        SET urun_id = ?, stok_miktari = ?, satis_fiyati = ? 
+                        WHERE id = ?
+                    ");
+                    $urun_bilgi = $pdo->prepare("SELECT onerilen_satis_fiyati FROM urunler WHERE id = ?");
+                    $urun_bilgi->execute([$urun_id]);
+                    $onerilen_fiyat = $urun_bilgi->fetchColumn();
+                    $stmt->execute([$urun_id, $miktar, $onerilen_fiyat, $raf_id]);
                 }
-            } else {
-                $mesaj = hataMesaj("Yetersiz bakiye! " . formatPara($toplam_maliyet) . " gerekli.");
+                
+                $pdo->commit();
+                $mesaj = basariliMesaj("{$miktar} adet ürün mağazaya transfer edildi!");
+                
+            } catch (Exception $e) {
+                $pdo->rollBack();
+                $mesaj = hataMesaj("Transfer sırasında hata oluştu!");
             }
         }
     }
 }
 
-// Ürün kategorilerini al
-$stmt = $pdo->query("SELECT * FROM urun_kategorileri ORDER BY kategori_adi");
-$kategoriler = $stmt->fetchAll();
+// İlan iptal işlemi
+if (isset($_POST['ilan_iptal'])) {
+    $ilan_id = $_POST['ilan_id'];
+    
+    $stmt = $pdo->prepare("SELECT * FROM pazar_ilanları WHERE id = ? AND satici_id = ? AND durum = 'aktif'");
+    $stmt->execute([$ilan_id, $_SESSION['oyuncu_id']]);
+    $ilan = $stmt->fetch();
+    
+    if ($ilan) {
+        $pdo->beginTransaction();
+        try {
+            // İlanı iptal et
+            $stmt = $pdo->prepare("UPDATE pazar_ilanları SET durum = 'iptal' WHERE id = ?");
+            $stmt->execute([$ilan_id]);
+            
+            // Ürünü depoya geri ekle
+            $stmt = $pdo->prepare("
+                UPDATE oyuncu_depolari 
+                SET stok_miktari = stok_miktari + ? 
+                WHERE oyuncu_id = ? AND urun_id = ?
+            ");
+            $stmt->execute([$ilan['miktar'], $_SESSION['oyuncu_id'], $ilan['urun_id']]);
+            
+            $pdo->commit();
+            $mesaj = basariliMesaj("İlan iptal edildi ve ürün depoya geri eklendi!");
+            
+        } catch (Exception $e) {
+            $pdo->rollBack();
+            $mesaj = hataMesaj("İptal işlemi sırasında hata oluştu!");
+        }
+    }
+}
 
-// Seçili kategoriye göre ürünleri al
-$kategori_id = isset($_GET['kategori']) ? $_GET['kategori'] : '';
-$where_clause = $kategori_id ? "WHERE kategori_id = ?" : "";
-$params = $kategori_id ? [$kategori_id] : [];
-
+// Oyuncunun depo stoklarını al
 $stmt = $pdo->prepare("
-    SELECT u.*, k.kategori_adi 
-    FROM urunler u
+    SELECT od.*, u.urun_adi, k.kategori_adi 
+    FROM oyuncu_depolari od
+    JOIN urunler u ON od.urun_id = u.id
     JOIN urun_kategorileri k ON u.kategori_id = k.id
-    {$where_clause}
+    WHERE od.oyuncu_id = ? AND od.stok_miktari > 0
     ORDER BY k.kategori_adi, u.urun_adi
 ");
-$stmt->execute($params);
-$urunler = $stmt->fetchAll();
+$stmt->execute([$_SESSION['oyuncu_id']]);
+$depo_stoklari = $stmt->fetchAll();
+
+// Pazar yeri ilanlarını al (kendi ilanları hariç)
+$stmt = $pdo->prepare("
+    SELECT pi.*, u.urun_adi, k.kategori_adi, o.kullanici_adi as satici_adi 
+    FROM pazar_ilanları pi
+    JOIN urunler u ON pi.urun_id = u.id
+    JOIN urun_kategorileri k ON u.kategori_id = k.id
+    JOIN oyuncular o ON pi.satici_id = o.id
+    WHERE pi.durum = 'aktif' AND pi.satici_id != ?
+    ORDER BY pi.ilan_tarihi DESC
+");
+$stmt->execute([$_SESSION['oyuncu_id']]);
+$pazar_ilanları = $stmt->fetchAll();
+
+// Oyuncunun kendi ilanlarını al
+$stmt = $pdo->prepare("
+    SELECT pi.*, u.urun_adi 
+    FROM pazar_ilanları pi
+    JOIN urunler u ON pi.urun_id = u.id
+    WHERE pi.satici_id = ? AND pi.durum = 'aktif'
+    ORDER BY pi.ilan_tarihi DESC
+");
+$stmt->execute([$_SESSION['oyuncu_id']]);
+$kendi_ilanları = $stmt->fetchAll();
 
 // Oyuncunun mağazalarını al
 $stmt = $pdo->prepare("SELECT * FROM magazalar WHERE oyuncu_id = ? AND durum = 'aktif' ORDER BY magaza_adi");
 $stmt->execute([$_SESSION['oyuncu_id']]);
 $magazalar = $stmt->fetchAll();
 
-// Son lojistik işlemlerini al
+// Son ticaret işlemlerini al
 $stmt = $pdo->prepare("
-    SELECT li.*, u.urun_adi, m.magaza_adi 
-    FROM lojistik_islemleri li
-    JOIN urunler u ON li.urun_id = u.id
-    JOIN magazalar m ON li.magaza_id = m.id
-    WHERE li.oyuncu_id = ?
-    ORDER BY li.transfer_tarihi DESC
+    SELECT tg.*, u.urun_adi, alici.kullanici_adi as alici_adi, satici.kullanici_adi as satici_adi 
+    FROM ticaret_gecmisi tg
+    JOIN urunler u ON tg.urun_id = u.id
+    JOIN oyuncular alici ON tg.alici_id = alici.id
+    JOIN oyuncular satici ON tg.satici_id = satici.id
+    WHERE tg.alici_id = ? OR tg.satici_id = ?
+    ORDER BY tg.ticaret_tarihi DESC
     LIMIT 10
 ");
-$stmt->execute([$_SESSION['oyuncu_id']]);
-$son_islemler = $stmt->fetchAll();
+$stmt->execute([$_SESSION['oyuncu_id'], $_SESSION['oyuncu_id']]);
+$son_ticaretler = $stmt->fetchAll();
 ?>
 
 <!DOCTYPE html>
@@ -128,22 +287,29 @@ $son_islemler = $stmt->fetchAll();
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Lojistik Depo</title>
+    <title>Depo ve Pazar Yeri</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <style>
-        .product-card {
-            border-radius: 10px;
+        .market-card {
+            border-radius: 15px;
             border: none;
-            box-shadow: 0 3px 10px rgba(0,0,0,0.1);
+            box-shadow: 0 5px 15px rgba(0,0,0,0.1);
             transition: transform 0.3s;
         }
-        .product-card:hover {
-            transform: translateY(-5px);
+        .market-card:hover {
+            transform: translateY(-2px);
         }
-        .stock-high { color: #28a745; }
-        .stock-medium { color: #ffc107; }
-        .stock-low { color: #dc3545; }
+        .stock-card {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border-radius: 15px;
+        }
+        .marketplace-card {
+            background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
+            color: white;
+            border-radius: 15px;
+        }
     </style>
 </head>
 <body class="bg-light">
@@ -161,196 +327,32 @@ $son_islemler = $stmt->fetchAll();
     </nav>
 
     <div class="container mt-4">
-        <h2><i class="fas fa-warehouse"></i> Lojistik Depo</h2>
+        <h2><i class="fas fa-warehouse"></i> Depo ve Pazar Yeri</h2>
         
         <?php echo $mesaj; ?>
 
-        <!-- Kategori Filtreleme -->
+        <!-- Depo Stoklarım -->
         <div class="row mb-4">
             <div class="col-12">
-                <div class="card">
-                    <div class="card-body">
-                        <h5><i class="fas fa-filter"></i> Kategori Filtresi</h5>
-                        <div class="btn-group flex-wrap" role="group">
-                            <a href="depo.php" class="btn <?php echo !$kategori_id ? 'btn-primary' : 'btn-outline-primary'; ?>">
-                                Tümü
-                            </a>
-                            <?php foreach ($kategoriler as $kategori): ?>
-                            <a href="depo.php?kategori=<?php echo $kategori['id']; ?>" 
-                               class="btn <?php echo $kategori_id == $kategori['id'] ? 'btn-primary' : 'btn-outline-primary'; ?>">
-                                <?php echo htmlspecialchars($kategori['kategori_adi']); ?>
-                            </a>
-                            <?php endforeach; ?>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Ürün Listesi -->
-        <div class="row">
-            <?php if (empty($magazalar)): ?>
-            <div class="col-12">
-                <div class="alert alert-warning">
-                    <i class="fas fa-exclamation-triangle"></i> 
-                    Ürün satın alabilmek için önce bir mağaza açmalısınız. 
-                    <a href="magaza.php" class="btn btn-primary btn-sm ms-2">Mağaza Aç</a>
-                </div>
-            </div>
-            <?php else: ?>
-                <?php foreach ($urunler as $urun): ?>
-                <div class="col-md-6 col-lg-4 mb-4">
-                    <div class="card product-card h-100">
-                        <div class="card-body">
-                            <div class="d-flex justify-content-between align-items-start mb-2">
-                                <h6 class="card-title"><?php echo htmlspecialchars($urun['urun_adi']); ?></h6>
-                                <span class="badge bg-secondary"><?php echo htmlspecialchars($urun['kategori_adi']); ?></span>
-                            </div>
-                            
-                            <div class="mb-3">
-                                <div class="d-flex justify-content-between">
-                                    <small>Alış Fiyatı:</small>
-                                    <strong class="text-danger"><?php echo formatPara($urun['alis_fiyati']); ?></strong>
-                                </div>
-                                <div class="d-flex justify-content-between">
-                                    <small>Önerilen Satış:</small>
-                                    <strong class="text-success"><?php echo formatPara($urun['onerilen_satis_fiyati']); ?></strong>
-                                </div>
-                                <div class="d-flex justify-content-between">
-                                    <small>Stok:</small>
-                                    <span class="<?php 
-                                        echo $urun['stok_durumu'] > 100 ? 'stock-high' : 
-                                            ($urun['stok_durumu'] > 20 ? 'stock-medium' : 'stock-low'); 
-                                    ?>">
-                                        <strong><?php echo $urun['stok_durumu']; ?> adet</strong>
-                                    </span>
-                                </div>
-                            </div>
-
-                            <?php if ($urun['stok_durumu'] > 0): ?>
-                            <form method="POST">
-                                <input type="hidden" name="urun_id" value="<?php echo $urun['id']; ?>">
-                                
-                                <div class="mb-2">
-                                    <label class="form-label form-label-sm">Mağaza Seçin</label>
-                                    <select name="magaza_id" class="form-select form-select-sm" required onchange="loadShelves(this, <?php echo $urun['id']; ?>)">
-                                        <option value="">Mağaza seçin...</option>
-                                        <?php foreach ($magazalar as $magaza): ?>
-                                        <option value="<?php echo $magaza['id']; ?>">
-                                            <?php echo htmlspecialchars($magaza['magaza_adi']); ?>
-                                        </option>
-                                        <?php endforeach; ?>
-                                    </select>
-                                </div>
-                                
-                                <div class="mb-2">
-                                    <label class="form-label form-label-sm">Raf Seçin</label>
-                                    <select name="raf_id" class="form-select form-select-sm" required id="raf_<?php echo $urun['id']; ?>" disabled>
-                                        <option value="">Önce mağaza seçin</option>
-                                    </select>
-                                </div>
-                                
-                                <div class="mb-2">
-                                    <label class="form-label form-label-sm">Miktar</label>
-                                    <input type="number" name="miktar" class="form-control form-control-sm" 
-                                           min="1" max="<?php echo $urun['stok_durumu']; ?>" value="1" required>
-                                </div>
-                                
-                                <button type="submit" name="urun_satin_al" class="btn btn-success btn-sm w-100">
-                                    <i class="fas fa-shopping-cart"></i> Satın Al
-                                </button>
-                            </form>
-                            <?php else: ?>
-                            <div class="alert alert-danger alert-sm">
-                                <small><i class="fas fa-times"></i> Stokta yok</small>
-                            </div>
-                            <?php endif; ?>
-                        </div>
-                    </div>
-                </div>
-                <?php endforeach; ?>
-            <?php endif; ?>
-        </div>
-
-        <!-- Son İşlemler -->
-        <?php if (!empty($son_islemler)): ?>
-        <div class="row mt-5">
-            <div class="col-12">
-                <div class="card">
+                <div class="card stock-card">
                     <div class="card-header">
-                        <h5><i class="fas fa-history"></i> Son Lojistik İşlemleri</h5>
+                        <h5><i class="fas fa-boxes"></i> Depo Stoklarım</h5>
                     </div>
                     <div class="card-body">
-                        <div class="table-responsive">
-                            <table class="table table-hover">
-                                <thead>
-                                    <tr>
-                                        <th>Tarih</th>
-                                        <th>Ürün</th>
-                                        <th>Mağaza</th>
-                                        <th>Miktar</th>
-                                        <th>Birim Fiyat</th>
-                                        <th>Toplam</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <?php foreach ($son_islemler as $islem): ?>
-                                    <tr>
-                                        <td><?php echo date('d.m.Y H:i', strtotime($islem['transfer_tarihi'])); ?></td>
-                                        <td><?php echo htmlspecialchars($islem['urun_adi']); ?></td>
-                                        <td><?php echo htmlspecialchars($islem['magaza_adi']); ?></td>
-                                        <td><?php echo $islem['miktar']; ?> adet</td>
-                                        <td><?php echo formatPara($islem['birim_maliyet']); ?></td>
-                                        <td><strong><?php echo formatPara($islem['toplam_maliyet']); ?></strong></td>
-                                    </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <?php endif; ?>
-    </div>
-
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script>
-        function loadShelves(select, urunId) {
-            const magazaId = select.value;
-            const rafSelect = document.getElementById('raf_' + urunId);
-            
-            if (!magazaId) {
-                rafSelect.innerHTML = '<option value="">Önce mağaza seçin</option>';
-                rafSelect.disabled = true;
-                return;
-            }
-            
-            // AJAX ile rafları yükle
-            fetch('get_shelves.php?magaza_id=' + magazaId + '&urun_id=' + urunId)
-                .then(response => response.json())
-                .then(data => {
-                    rafSelect.innerHTML = '';
-                    if (data.length === 0) {
-                        rafSelect.innerHTML = '<option value="">Uygun raf bulunamadı</option>';
-                        rafSelect.disabled = true;
-                    } else {
-                        rafSelect.disabled = false;
-                        data.forEach(raf => {
-                            const option = document.createElement('option');
-                            option.value = raf.id;
-                            option.textContent = 'Raf ' + raf.raf_numarasi + 
-                                (raf.urun_adi ? ' (' + raf.urun_adi + ' - ' + raf.stok_miktari + ' adet)' : ' (Boş)');
-                            rafSelect.appendChild(option);
-                        });
-                    }
-                })
-                .catch(error => {
-                    console.error('Hata:', error);
-                    rafSelect.innerHTML = '<option value="">Hata oluştu</option>';
-                    rafSelect.disabled = true;
-                });
-        }
-    </script>
-</body>
-</html>
+                        <?php if (empty($depo_stoklari)): ?>
+                            <p class="text-center">Deponuzda ürün bulunmamaktadır. Tesislerinizden ürün üretin!</p>
+                        <?php else: ?>
+                            <div class="row">
+                                <?php foreach ($depo_stoklari as $stok): ?>
+                                <div class="col-md-6 col-lg-4 mb-3">
+                                    <div class="card bg-white text-dark">
+                                        <div class="card-body">
+                                            <h6><?php echo htmlspecialchars($stok['urun_adi']); ?></h6>
+                                            <p class="mb-2">
+                                                <small>Kategori: <?php echo htmlspecialchars($stok['kategori_adi']); ?></small><br>
+                                                <strong>Stok: <?php echo $stok['stok_miktari']; ?> adet</strong><br>
+                                                <small>Ort. Maliyet: <?php echo formatPara($stok['ortalama_maliyet']); ?></small>
+                                            </p>
+                                            
+                                            <!-- Pazara Sat Formu -->
+                                            <form method="POST"
